@@ -176,9 +176,13 @@ impl<S: StateStore> SimpleAggExecutor<S> {
         }
 
         // Apply chunk to each of the state (per agg_call).
-        vars.agg_group
-            .apply_chunk(&chunk, &this.agg_calls, &this.agg_funcs, visibilities)
-            .await?;
+        let chunks = this
+            .agg_calls
+            .iter()
+            .zip_eq_fast(&this.storages)
+            .zip_eq_fast(visibilities)
+            .map(|((call, storage), visibility)| storage.project_chunk(&chunk, call, visibility));
+        vars.agg_group.apply_chunk(chunks, &this.agg_funcs).await?;
 
         // Mark state as changed.
         vars.state_changed = true;

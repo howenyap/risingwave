@@ -44,6 +44,20 @@ pub enum AggStateStorage<S: StateStore> {
     },
 }
 
+impl<S: StateStore> AggStateStorage<S> {
+    pub(super) fn project_chunk(
+        &self,
+        chunk: &StreamChunk,
+        call: &AggCall,
+        visibility: Bitmap,
+    ) -> StreamChunk {
+        match self {
+            Self::Value => chunk.project_with_vis(call.args.val_indices(), visibility),
+            Self::MaterializedInput { .. } => chunk.clone_with_vis(visibility),
+        }
+    }
+}
+
 /// State for single aggregation call. It manages the state cache and interact with the
 /// underlying state store if necessary.
 pub enum AggState {
@@ -101,25 +115,19 @@ impl AggState {
         })
     }
 
-    /// Apply input chunk to the state.
+    /// Apply a chunk projected to the call's arguments for value states, or to all input
+    /// columns for materialized-input states.
     pub async fn apply_chunk(
         &mut self,
         chunk: &StreamChunk,
-        call: &AggCall,
         func: &BoxedAggregateFunction,
-        visibility: Bitmap,
     ) -> StreamExecutorResult<()> {
         match self {
             Self::Value(state) => {
-                let chunk = chunk.project_with_vis(call.args.val_indices(), visibility);
-                func.update(state, &chunk).await?;
+                func.update(state, chunk).await?;
                 Ok(())
             }
-            Self::MaterializedInput(state) => {
-                // the input chunk for minput is unprojected
-                let chunk = chunk.clone_with_vis(visibility);
-                state.apply_chunk(&chunk)
-            }
+            Self::MaterializedInput(state) => state.apply_chunk(chunk),
         }
     }
 

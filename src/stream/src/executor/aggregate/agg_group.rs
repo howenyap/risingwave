@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::borrow::Borrow;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
 use risingwave_common::array::StreamChunk;
 use risingwave_common::array::stream_record::{Record, RecordType};
-use risingwave_common::bitmap::Bitmap;
 use risingwave_common::catalog::Schema;
 use risingwave_common::must_match;
 use risingwave_common::row::{OwnedRow, Row, RowExt};
@@ -372,26 +372,22 @@ impl<S: StateStore, Strtg: Strategy> AggGroup<S, Strtg> {
         self.prev_inter_states.is_none()
     }
 
-    /// Apply input chunk to all managed agg states.
-    ///
-    /// `mappings` contains the column mappings from input chunk to each agg call.
-    /// `visibilities` contains the row visibility of the input chunk for each agg call.
+    /// Apply the input chunk for each agg call to its corresponding state.
     pub async fn apply_chunk(
         &mut self,
-        chunk: &StreamChunk,
-        calls: &[AggCall],
+        chunks: impl ExactSizeIterator<Item = impl Borrow<StreamChunk>>,
         funcs: &[BoxedAggregateFunction],
-        visibilities: Vec<Bitmap>,
     ) -> StreamExecutorResult<()> {
         if self.curr_row_count() == 0 {
             tracing::trace!(group = ?self.ctx.group_key_row(), "first time see this group");
         }
-        for (((state, call), func), visibility) in (self.states.iter_mut())
-            .zip_eq_fast(calls)
+        for ((state, func), chunk) in self
+            .states
+            .iter_mut()
             .zip_eq_fast(funcs)
-            .zip_eq_fast(visibilities)
+            .zip_eq_fast(chunks)
         {
-            state.apply_chunk(chunk, call, func, visibility).await?;
+            state.apply_chunk(chunk.borrow(), func).await?;
         }
 
         if self.curr_row_count() == 0 {

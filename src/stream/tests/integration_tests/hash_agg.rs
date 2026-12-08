@@ -14,6 +14,7 @@
 
 use risingwave_common::util::epoch::test_epoch;
 use risingwave_expr::aggregate::AggCall;
+use risingwave_expr::expr::build_from_pretty;
 use risingwave_stream::executor::test_utils::agg_executor::new_boxed_hash_agg_executor;
 
 use crate::prelude::*;
@@ -149,6 +150,73 @@ async fn test_hash_agg_count_sum() {
         "#]],
         SnapshotOptions::default().sort_chunk(true),
     );
+}
+
+#[tokio::test]
+async fn test_hash_agg_projected_inputs_with_filter() {
+    let schema = Schema::new(vec![Field::unnamed(DataType::Int64); 3]);
+    let (mut tx, source) = MockSource::channel();
+    let mut hash_agg = new_boxed_hash_agg_executor(
+        MemoryStateStore::new(),
+        source.into_executor(schema, vec![]),
+        false,
+        vec![
+            AggCall::from_pretty("(count:int8)"),
+            AggCall::from_pretty("(sum:int8 $1:int8)"),
+            AggCall::from_pretty("(sum:int8 $2:int8)")
+                .with_filter(build_from_pretty("(greater_than:boolean $1:int8 10:int8)")),
+        ],
+        0,
+        vec![0],
+        vec![],
+        1024,
+        false,
+        1,
+    )
+    .await
+    .execute();
+
+    tx.push_barrier(test_epoch(1), false);
+    tx.push_chunk(StreamChunk::from_pretty(
+        " I  I   I
+        + 1  5 100
+        + 2 30 200
+        + 1 15 300
+        + 1 12  80
+        + 2 40 400 D
+        + 3  2 500",
+    ));
+    tx.push_barrier(test_epoch(2), false);
+    tx.push_chunk(StreamChunk::from_pretty(
+        " I  I   I
+        - 1 15 300
+        + 2  1 700",
+    ));
+    tx.push_barrier(test_epoch(3), false);
+
+    hash_agg.expect_barrier().await;
+    assert_eq!(
+        hash_agg.expect_chunk().await.sort_rows(),
+        StreamChunk::from_pretty(
+            " I I  I   I
+            + 1 3 32 380
+            + 2 1 30 200
+            + 3 1  2   .",
+        ),
+    );
+    hash_agg.expect_barrier().await;
+    assert_eq!(
+        hash_agg.expect_chunk().await.sort_rows(),
+        StreamChunk::from_pretty(
+            "  I I  I   I
+            U- 1 3 32 380
+            U+ 1 2 17  80
+            U- 2 1 30 200
+            U+ 2 2 31 200",
+        )
+        .sort_rows(),
+    );
+    hash_agg.expect_barrier().await;
 }
 
 #[tokio::test]
