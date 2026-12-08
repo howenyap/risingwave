@@ -14,9 +14,9 @@
 
 use std::hint::black_box;
 
-use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use risingwave_common::array::ArrayBuilderImpl;
-use risingwave_common::types::{DataType, Datum};
+use risingwave_common::types::{DataType, Datum, DatumRef, ScalarRefImpl};
 
 pub fn bench_bigint(c: &mut Criterion) {
     c.bench_function("bench_bigint", |b| {
@@ -35,5 +35,43 @@ pub fn bench_bigint(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_bigint);
+fn bench_single_append(c: &mut Criterion) {
+    const ROWS: usize = 1024;
+    let mut group = c.benchmark_group("single_append");
+    group.throughput(Throughput::Elements(ROWS as u64));
+
+    for (name, data_type, datum, nullable) in [
+        ("bigint", DataType::Int64, ScalarRefImpl::Int64(3), false),
+        (
+            "nullable_bigint",
+            DataType::Int64,
+            ScalarRefImpl::Int64(3),
+            true,
+        ),
+        (
+            "varchar",
+            DataType::Varchar,
+            ScalarRefImpl::Utf8("value"),
+            false,
+        ),
+    ] {
+        let datums: Vec<DatumRef<'_>> = (0..ROWS)
+            .map(|i| (!(nullable && i % 4 == 0)).then_some(datum))
+            .collect();
+        group.bench_function(name, |b| {
+            b.iter_batched(
+                || ArrayBuilderImpl::with_type(ROWS, data_type.clone()),
+                |mut builder| {
+                    for &datum in black_box(datums.as_slice()) {
+                        builder.append(datum);
+                    }
+                    black_box(builder)
+                },
+                BatchSize::SmallInput,
+            );
+        });
+    }
+}
+
+criterion_group!(benches, bench_bigint, bench_single_append);
 criterion_main!(benches);
