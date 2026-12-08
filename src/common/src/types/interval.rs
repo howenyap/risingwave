@@ -1542,6 +1542,17 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_spaced_minus() {
+        for (input, months, days) in [("- 1 day", 0, -1), ("1 month - 1 day", 1, -1)] {
+            let interval = input.parse::<Interval>().unwrap();
+            assert_eq!(
+                (interval.months(), interval.days(), interval.usecs()),
+                (months, days, 0)
+            );
+        }
+    }
+
+    #[test]
     fn test_to_string() {
         assert_eq!(
             Interval::from_month_day_usec(-14, 3, (11 * 3600 + 45 * 60 + 14) * USECS_PER_SEC + 233)
