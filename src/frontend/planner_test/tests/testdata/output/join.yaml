@@ -1230,3 +1230,12 @@
 
     Table 4294967294 { columns: [ v, cnt, _rw_timestamp, _rw_vnode ], primary key: [ $0 ASC ], value indices: [ 0, 1 ], distribution key: [ 0 ], read pk prefix len hint: 1 }
 
+- name: Right-only join condition with a left projection
+  sql: |
+    create table t (a int);
+    create table u (c int);
+    select * from (select a + 1 as a from t) l join u on u.c is null;
+  stream_error: |-
+    Not supported: streaming nested-loop join
+    HINT: The non-equal join in the query requires a nested-loop join executor, which could be very expensive to run. Consider rewriting the query to use dynamic filter as a substitute if possible.
+    See also: https://docs.risingwave.com/processing/sql/dynamic-filters

@@ -417,3 +417,10 @@
   expected_outputs:
   - stream_plan
   - stream_dist_plan
+- name: Right-only join condition with a left projection
+  sql: |
+    create table t (a int);
+    create table u (c int);
+    select * from (select a + 1 as a from t) l join u on u.c is null;
+  expected_outputs:
+  - stream_error

@@ -137,27 +137,17 @@ impl LogicalJoin {
         &self.core
     }
 
-    /// Collect all input ref in the on condition. And separate them into left and right.
+    /// Collect the input references in the join condition as left and right input-local indices.
     pub fn input_idx_on_condition(&self) -> (Vec<usize>, Vec<usize>) {
+        let left_len = self.core.left.schema().len();
         let input_refs = self
-            .core
-            .on
-            .as_condition_ref()
-            .expect("logical join should store predicate as Condition")
-            .collect_input_refs(self.core.left.schema().len() + self.core.right.schema().len());
-        let index_group = input_refs
-            .ones()
-            .chunk_by(|i| *i < self.core.left.schema().len());
-        let left_index = index_group
-            .into_iter()
-            .next()
-            .map_or(vec![], |group| group.1.collect_vec());
-        let right_index = index_group.into_iter().next().map_or(vec![], |group| {
-            group
-                .1
-                .map(|i| i - self.core.left.schema().len())
-                .collect_vec()
-        });
+            .on()
+            .collect_input_refs(left_len + self.core.right.schema().len());
+        let (left_index, mut right_index): (Vec<_>, Vec<_>) =
+            input_refs.ones().partition(|&index| index < left_len);
+        for index in &mut right_index {
+            *index -= left_len;
+        }
         (left_index, right_index)
     }
 
