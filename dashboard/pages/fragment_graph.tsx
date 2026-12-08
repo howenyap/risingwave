@@ -37,7 +37,7 @@ import { dagStratify } from "d3-dag"
 import _ from "lodash"
 import Head from "next/head"
 import { parseAsInteger, useQueryState } from "nuqs"
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react"
+import { Fragment, useEffect, useMemo, useState } from "react"
 import FragmentDependencyGraph from "../components/FragmentDependencyGraph"
 import FragmentGraph from "../components/FragmentGraph"
 import TimeControls from "../components/TimeControls"
@@ -248,11 +248,10 @@ export default function Streaming() {
     }
   }, [jobId])
 
-  const fragmentDependencyCallback = useCallback(() => {
+  const fragmentDependencies = useMemo(() => {
     if (tableFragments) {
       const fragmentDep = buildFragmentDependencyAsEdges(tableFragments)
       return {
-        fragments: tableFragments,
         fragmentDep,
         fragmentDepDag: dagStratify()(fragmentDep),
       }
@@ -269,13 +268,11 @@ export default function Streaming() {
     }
   }, [jobId, streamingJobList, setJobId])
 
-  // The table fragments of the selected fragment id
-  const fragmentDependency = fragmentDependencyCallback()?.fragmentDep
-  const fragmentDependencyDag = fragmentDependencyCallback()?.fragmentDepDag
-  const fragments = fragmentDependencyCallback()?.fragments
+  const fragmentDependency = fragmentDependencies?.fragmentDep
+  const fragmentDependencyDag = fragmentDependencies?.fragmentDepDag
 
-  const planNodeDependenciesCallback = useCallback(() => {
-    const fragments_ = fragments?.fragments
+  const planNodeDependencies = useMemo(() => {
+    const fragments_ = tableFragments?.fragments
     if (fragments_) {
       const planNodeDependencies = new Map<
         string,
@@ -289,9 +286,7 @@ export default function Streaming() {
       return planNodeDependencies
     }
     return undefined
-  }, [fragments?.fragments])
-
-  const planNodeDependencies = planNodeDependenciesCallback()
+  }, [tableFragments])
 
   const [searchActorId, setSearchActorId] = useState<string>("")
   const [searchFragId, setSearchFragId] = useState<string>("")

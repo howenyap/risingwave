@@ -14,7 +14,14 @@ import loadable from "@loadable/component"
 import * as d3 from "d3"
 import * as dagre from "dagre"
 import { cloneDeep } from "lodash"
-import { Fragment, useCallback, useEffect, useRef, useState } from "react"
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react"
 import { Edge, Enter, FragmentBox, Position } from "../lib/layout"
 import { PlanNodeDatum } from "../pages/fragment_graph"
 import { ChannelDeltaStats, FragmentStats } from "../proto/gen/monitor_service"
@@ -115,7 +122,13 @@ export default function FragmentGraph({
     [onOpen, setCurrentStreamNode]
   )
 
-  const planNodeDependencyDagCallback = useCallback(() => {
+  const {
+    svgWidth,
+    svgHeight,
+    edges: fragmentEdgeLayout,
+    layoutResult: fragmentLayout,
+    includedFragmentIds,
+  } = useMemo(() => {
     const deps = cloneDeep(planNodeDependencies)
     const fragmentDependencyDag = cloneDeep(fragmentDependency)
 
@@ -215,14 +228,6 @@ export default function FragmentGraph({
       includedFragmentIds,
     }
   }, [planNodeDependencies, fragmentDependency])
-
-  const {
-    svgWidth,
-    svgHeight,
-    edges: fragmentEdgeLayout,
-    layoutResult: fragmentLayout,
-    includedFragmentIds,
-  } = planNodeDependencyDagCallback()
 
   useEffect(() => {
     if (fragmentLayout) {
