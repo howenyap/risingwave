@@ -374,14 +374,14 @@ impl<S: StateStore, Strtg: Strategy> AggGroup<S, Strtg> {
 
     /// Apply input chunk to all managed agg states.
     ///
-    /// `mappings` contains the column mappings from input chunk to each agg call.
-    /// `visibilities` contains the row visibility of the input chunk for each agg call.
+    /// A call without its own visibility uses the shared group visibility.
     pub async fn apply_chunk(
         &mut self,
         chunk: &StreamChunk,
         calls: &[AggCall],
         funcs: &[BoxedAggregateFunction],
-        visibilities: Vec<Bitmap>,
+        visibilities: impl ExactSizeIterator<Item = Option<Bitmap>>,
+        mut group_visibility: Option<Bitmap>,
     ) -> StreamExecutorResult<()> {
         if self.curr_row_count() == 0 {
             tracing::trace!(group = ?self.ctx.group_key_row(), "first time see this group");
@@ -391,7 +391,24 @@ impl<S: StateStore, Strtg: Strategy> AggGroup<S, Strtg> {
             .zip_eq_fast(funcs)
             .zip_eq_fast(visibilities)
         {
-            state.apply_chunk(chunk, call, func, visibility).await?;
+            let uses_group_visibility = visibility.is_none();
+            let visibility = visibility.or_else(|| group_visibility.take()).unwrap();
+            let input = match state {
+                AggState::Value(state) => {
+                    let input = chunk.project_with_vis(call.args.val_indices(), visibility);
+                    func.update(state, &input).await?;
+                    input
+                }
+                AggState::MaterializedInput(state) => {
+                    // The input chunk for minput is unprojected.
+                    let input = chunk.clone_with_vis(visibility);
+                    state.apply_chunk(&input)?;
+                    input
+                }
+            };
+            if uses_group_visibility {
+                group_visibility = Some(input.into_parts().0.into_parts_v2().1);
+            }
         }
 
         if self.curr_row_count() == 0 {

@@ -344,8 +344,11 @@ impl<K: HashKey, S: StateStore> HashAggExecutor<K, S> {
         // Calculate the row visibility for every agg call.
         let mut call_visibilities = Vec::with_capacity(this.agg_calls.len());
         for agg_call in &this.agg_calls {
-            let agg_call_filter_res = agg_call_filter_res(agg_call, &chunk).await?;
-            call_visibilities.push(agg_call_filter_res);
+            let visibility = agg_call_filter_res(agg_call, &chunk).await?;
+            // Even without FILTER, some calls mask out null arguments.
+            let has_filter =
+                agg_call.filter.is_some() || visibility.count_ones() != chunk.cardinality();
+            call_visibilities.push(has_filter.then_some(visibility));
         }
 
         // Materialize input chunk if needed and possible.
@@ -357,43 +360,61 @@ impl<K: HashKey, S: StateStore> HashAggExecutor<K, S> {
             if let AggStateStorage::MaterializedInput { table, mapping, .. } = storage
                 && !call.distinct
             {
+                let visibility = visibility.as_ref().unwrap_or_else(|| chunk.visibility());
                 let chunk = chunk.project_with_vis(mapping.upstream_columns(), visibility.clone());
                 table.write_chunk(chunk);
             }
         }
 
         // Apply chunk to each of the state (per agg_call), for each group.
+        let mut group_call_visibilities = vec![None; this.agg_calls.len()];
         for (key, visibility) in group_visibilities {
             let agg_group: &mut BoxedAggGroup<_> = &mut vars.dirty_groups.get_mut(&key).unwrap();
 
-            let visibilities = call_visibilities
+            for ((call, call_vis), group_call_vis) in this
+                .agg_calls
                 .iter()
-                .map(|call_vis| call_vis & &visibility)
-                .collect();
-            let visibilities = vars
-                .distinct_dedup
-                .dedup_chunk(
+                .zip_eq_fast(&call_visibilities)
+                .zip_eq_fast(&mut group_call_visibilities)
+            {
+                *group_call_vis = match call_vis {
+                    Some(call_vis) => Some(call_vis & &visibility),
+                    None if call.distinct => Some(visibility.clone()),
+                    None => None,
+                };
+            }
+            vars.distinct_dedup
+                .dedup_chunk_in_place(
                     chunk.ops(),
                     chunk.columns(),
-                    visibilities,
+                    &mut group_call_visibilities,
                     &mut this.distinct_dedup_tables,
                     agg_group.group_key(),
+                    |visibility| visibility.as_mut().unwrap(),
                 )
                 .await?;
             for ((call, storage), visibility) in (this.agg_calls.iter())
                 .zip_eq_fast(&mut this.storages)
-                .zip_eq_fast(visibilities.iter())
+                .zip_eq_fast(group_call_visibilities.iter())
             {
                 if let AggStateStorage::MaterializedInput { table, mapping, .. } = storage
                     && call.distinct
                 {
-                    let chunk =
-                        chunk.project_with_vis(mapping.upstream_columns(), visibility.clone());
+                    let chunk = chunk.project_with_vis(
+                        mapping.upstream_columns(),
+                        visibility.as_ref().unwrap().clone(),
+                    );
                     table.write_chunk(chunk);
                 }
             }
             agg_group
-                .apply_chunk(&chunk, &this.agg_calls, &this.agg_funcs, visibilities)
+                .apply_chunk(
+                    &chunk,
+                    &this.agg_calls,
+                    &this.agg_funcs,
+                    group_call_visibilities.iter_mut().map(Option::take),
+                    Some(visibility),
+                )
                 .await?;
         }
 

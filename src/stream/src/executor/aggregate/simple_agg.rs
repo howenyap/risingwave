@@ -177,7 +177,13 @@ impl<S: StateStore> SimpleAggExecutor<S> {
 
         // Apply chunk to each of the state (per agg_call).
         vars.agg_group
-            .apply_chunk(&chunk, &this.agg_calls, &this.agg_funcs, visibilities)
+            .apply_chunk(
+                &chunk,
+                &this.agg_calls,
+                &this.agg_funcs,
+                visibilities.into_iter().map(Some),
+                None,
+            )
             .await?;
 
         // Mark state as changed.

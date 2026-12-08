@@ -212,12 +212,16 @@ impl<S: StateStore> ColumnDeduplicater<S> {
 /// # Safety
 ///
 /// There must not be duplicate items in `indices`.
-unsafe fn get_many_mut_from_slice<'a, T>(slice: &'a mut [T], indices: &[usize]) -> Vec<&'a mut T> {
+unsafe fn get_many_mut_from_slice<'a, T, U>(
+    slice: &'a mut [T],
+    indices: &[usize],
+    mut map: impl FnMut(&'a mut T) -> &'a mut U,
+) -> Vec<&'a mut U> {
     let mut res = Vec::with_capacity(indices.len());
     let ptr = slice.as_mut_ptr();
     for &idx in indices {
         unsafe {
-            res.push(&mut *ptr.add(idx));
+            res.push(map(&mut *ptr.add(idx)));
         }
     }
     res
@@ -273,18 +277,40 @@ impl<S: StateStore> DistinctDeduplicater<S> {
         dedup_tables: &mut HashMap<usize, StateTable<S>>,
         group_key: Option<&GroupKey>,
     ) -> StreamExecutorResult<Vec<Bitmap>> {
+        self.dedup_chunk_in_place(
+            ops,
+            columns,
+            &mut visibilities,
+            dedup_tables,
+            group_key,
+            |visibility| visibility,
+        )
+        .await?;
+        Ok(visibilities)
+    }
+
+    pub async fn dedup_chunk_in_place<V>(
+        &mut self,
+        ops: &[Op],
+        columns: &[ArrayRef],
+        visibilities: &mut [V],
+        dedup_tables: &mut HashMap<usize, StateTable<S>>,
+        group_key: Option<&GroupKey>,
+        mut get_visibility: impl FnMut(&mut V) -> &mut Bitmap,
+    ) -> StreamExecutorResult<()> {
         for (distinct_col, (call_indices, deduplicater)) in &mut self.deduplicaters {
             let column = &columns[*distinct_col];
             let dedup_table = dedup_tables.get_mut(distinct_col).unwrap();
             // Select visibilities (as mutable references) of distinct agg calls that distinct on
             // `distinct_col` so that `Deduplicater` doesn't need to care about index mapping.
             // SAFETY: all items in `agg_call_indices` are unique by nature, see `new`.
-            let visibilities = unsafe { get_many_mut_from_slice(&mut visibilities, call_indices) };
+            let visibilities =
+                unsafe { get_many_mut_from_slice(visibilities, call_indices, &mut get_visibility) };
             deduplicater
                 .dedup(ops, column, visibilities, dedup_table, group_key)
                 .await?;
         }
-        Ok(visibilities)
+        Ok(())
     }
 
     /// Flush dedup state caches to dedup tables.

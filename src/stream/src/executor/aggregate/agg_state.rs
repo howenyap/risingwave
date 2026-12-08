@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use risingwave_common::array::StreamChunk;
-use risingwave_common::bitmap::Bitmap;
 use risingwave_common::catalog::Schema;
 use risingwave_common::must_match;
 use risingwave_common::types::Datum;
@@ -99,28 +97,6 @@ impl AggState {
                 input_schema,
             )?)),
         })
-    }
-
-    /// Apply input chunk to the state.
-    pub async fn apply_chunk(
-        &mut self,
-        chunk: &StreamChunk,
-        call: &AggCall,
-        func: &BoxedAggregateFunction,
-        visibility: Bitmap,
-    ) -> StreamExecutorResult<()> {
-        match self {
-            Self::Value(state) => {
-                let chunk = chunk.project_with_vis(call.args.val_indices(), visibility);
-                func.update(state, &chunk).await?;
-                Ok(())
-            }
-            Self::MaterializedInput(state) => {
-                // the input chunk for minput is unprojected
-                let chunk = chunk.clone_with_vis(visibility);
-                state.apply_chunk(&chunk)
-            }
-        }
     }
 
     /// Get the output of aggregations.

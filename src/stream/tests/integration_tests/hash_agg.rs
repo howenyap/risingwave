@@ -14,6 +14,7 @@
 
 use risingwave_common::util::epoch::test_epoch;
 use risingwave_expr::aggregate::AggCall;
+use risingwave_expr::expr::build_from_pretty;
 use risingwave_stream::executor::test_utils::agg_executor::new_boxed_hash_agg_executor;
 
 use crate::prelude::*;
@@ -149,6 +150,56 @@ async fn test_hash_agg_count_sum() {
         "#]],
         SnapshotOptions::default().sort_chunk(true),
     );
+}
+
+#[tokio::test]
+async fn test_hash_agg_mixed_call_visibilities() {
+    let (mut tx, source) = MockSource::channel();
+    let schema = Schema::new(vec![Field::unnamed(DataType::Int64); 3]);
+    let mut agg = new_boxed_hash_agg_executor(
+        MemoryStateStore::new(),
+        source.into_executor(schema, vec![2]),
+        false,
+        vec![
+            AggCall::from_pretty("(count:int8)"),
+            AggCall::from_pretty("(sum:int8 $1:int8)")
+                .with_filter(build_from_pretty("(greater_than:boolean $1:int8 5:int8)")),
+            AggCall::from_pretty("(sum:int8 $1:int8)"),
+            AggCall::from_pretty("(min:int8 $1:int8)"),
+        ],
+        0,
+        vec![0],
+        vec![2],
+        1024,
+        false,
+        1,
+    )
+    .await
+    .execute();
+
+    tx.push_barrier(test_epoch(1), false);
+    tx.push_chunk(StreamChunk::from_pretty(
+        " I  I I
+        + 1  3 1
+        + 1  . 2
+        + 1 13 3
+        + 1  1 4 D
+        + 2  4 5
+        + 2  1 6
+        + 3 99 7 D",
+    ));
+    tx.push_barrier(test_epoch(2), false);
+
+    agg.expect_barrier().await;
+    assert_eq!(
+        agg.expect_chunk().await.sort_rows(),
+        StreamChunk::from_pretty(
+            " I I  I  I I
+            + 1 3 13 16 3
+            + 2 2  .  5 1",
+        ),
+    );
+    agg.expect_barrier().await;
 }
 
 #[tokio::test]
