@@ -1622,145 +1622,141 @@ impl DdlController {
         // make it immutable
         let streaming_job = streaming_job;
 
-        let auto_refresh_schema_sinks = if let StreamingJob::Table(_, table, _) = &streaming_job {
-            let auto_refresh_schema_sinks = self
-                .metadata_manager
-                .catalog_controller
-                .get_sink_auto_refresh_schema_from(table.id)
-                .await?;
-            if !auto_refresh_schema_sinks.is_empty() {
-                let original_table_columns = self
-                    .metadata_manager
-                    .catalog_controller
-                    .get_table_columns(table.id)
-                    .await?;
-                // compare column id to find newly added and removed columns
-                let original_table_column_ids: HashSet<_> = original_table_columns
-                    .iter()
-                    .map(|col| col.column_id())
-                    .collect();
-                let new_table_column_ids: HashSet<_> = table
-                    .columns
-                    .iter()
-                    .map(|col| ColumnId::new(col.column_desc.as_ref().unwrap().column_id as _))
-                    .collect();
-                let newly_added_columns = table
-                    .columns
-                    .iter()
-                    .filter(|col| {
-                        !original_table_column_ids.contains(&ColumnId::new(
-                            col.column_desc.as_ref().unwrap().column_id as _,
-                        ))
-                    })
-                    .map(|col| ColumnCatalog::from(col.clone()))
-                    .collect_vec();
-                let removed_columns = original_table_columns
-                    .iter()
-                    .filter(|col| !new_table_column_ids.contains(&col.column_id()))
-                    .cloned()
-                    .collect_vec();
-                // Fail before any fragment rewrite or catalog persistence so a rejected ALTER
-                // leaves no partial state.
-                if let Some(variant_column) = first_variant_column(&newly_added_columns) {
-                    let sink_names = auto_refresh_schema_sinks
-                        .iter()
-                        .map(|sink| format!("`{}`", sink.name))
-                        .join(", ");
-                    return Err(MetaError::invalid_parameter(format!(
-                        "cannot add VARIANT column `{}` because sink(s) {} with auto schema refresh do not support VARIANT",
-                        variant_column.name_with_hidden(),
-                        sink_names,
-                    )));
-                }
-                let mut sinks = Vec::with_capacity(auto_refresh_schema_sinks.len());
-                for sink in auto_refresh_schema_sinks {
-                    let sink_job_fragments = self
-                        .metadata_manager
-                        .get_job_fragments_by_id(sink.id.as_job_id())
-                        .await?;
-                    if sink_job_fragments.fragments.len() != 1 {
-                        return Err(anyhow!(
-                            "auto schema refresh sink must have only one fragment, but got {}",
-                            sink_job_fragments.fragments.len()
-                        )
-                        .into());
-                    }
-                    let sink_ctx = sink_job_fragments.ctx;
-                    let original_sink_fragment =
-                        sink_job_fragments.fragments.into_values().next().unwrap();
-                    let (new_sink_fragment, new_schema, new_log_store_table) =
-                        rewrite_refresh_schema_sink_fragment(
-                            &original_sink_fragment,
-                            &sink,
-                            &newly_added_columns,
-                            &removed_columns,
-                            table,
-                            fragment_graph.table_fragment_id(),
-                            self.env.id_gen_manager(),
-                        )?;
-
-                    let streaming_job = StreamingJob::Sink(sink, None);
-
-                    let tmp_sink_model = self
-                        .metadata_manager
-                        .catalog_controller
-                        .create_job_catalog_for_replace(&streaming_job, None, None, None)
-                        .await?;
-                    let tmp_sink_id = tmp_sink_model.job_id.as_sink_id();
-                    let StreamingJob::Sink(sink, _) = streaming_job else {
-                        unreachable!()
-                    };
-
-                    sinks.push(AutoRefreshSchemaSinkContext {
-                        tmp_sink_id,
-                        original_sink: sink,
-                        original_fragment: original_sink_fragment,
-                        new_schema,
-                        newly_add_fields: newly_added_columns
-                            .iter()
-                            .map(|col| Field::from(&col.column_desc))
-                            .collect(),
-                        removed_column_names: removed_columns
-                            .iter()
-                            .map(|col| col.name.clone())
-                            .collect(),
-                        new_fragment: new_sink_fragment,
-                        new_log_store_table: new_log_store_table.map(Box::new),
-                        ctx: sink_ctx,
-                    });
-                }
-                Some(sinks)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let streaming_job_model = self
-            .metadata_manager
-            .catalog_controller
-            .create_job_catalog_for_replace(
-                &streaming_job,
-                Some(&ctx),
-                fragment_graph.specified_parallelism().as_ref(),
-                Some(fragment_graph.max_parallelism()),
-            )
-            .await?;
-        let tmp_id = streaming_job_model.job_id;
-
-        let tmp_sink_ids = auto_refresh_schema_sinks.as_ref().map(|sinks| {
-            sinks
-                .iter()
-                .map(|sink| sink.tmp_sink_id.as_object_id())
-                .collect_vec()
-        });
-
-        tracing::debug!(id = %job_id, "building replace streaming job");
+        let mut temporary_job_ids = vec![];
         let mut updated_sink_catalogs = vec![];
-
         let mut drop_table_connector_ctx = None;
         let result: MetaResult<_> = try {
+            let auto_refresh_schema_sinks = if let StreamingJob::Table(_, table, _) = &streaming_job
+            {
+                let auto_refresh_schema_sinks = self
+                    .metadata_manager
+                    .catalog_controller
+                    .get_sink_auto_refresh_schema_from(table.id)
+                    .await?;
+                if !auto_refresh_schema_sinks.is_empty() {
+                    let original_table_columns = self
+                        .metadata_manager
+                        .catalog_controller
+                        .get_table_columns(table.id)
+                        .await?;
+                    // compare column id to find newly added and removed columns
+                    let original_table_column_ids: HashSet<_> = original_table_columns
+                        .iter()
+                        .map(|col| col.column_id())
+                        .collect();
+                    let new_table_column_ids: HashSet<_> = table
+                        .columns
+                        .iter()
+                        .map(|col| ColumnId::new(col.column_desc.as_ref().unwrap().column_id as _))
+                        .collect();
+                    let newly_added_columns = table
+                        .columns
+                        .iter()
+                        .filter(|col| {
+                            !original_table_column_ids.contains(&ColumnId::new(
+                                col.column_desc.as_ref().unwrap().column_id as _,
+                            ))
+                        })
+                        .map(|col| ColumnCatalog::from(col.clone()))
+                        .collect_vec();
+                    let removed_columns = original_table_columns
+                        .iter()
+                        .filter(|col| !new_table_column_ids.contains(&col.column_id()))
+                        .cloned()
+                        .collect_vec();
+                    // Fail before any fragment rewrite or catalog persistence so a rejected ALTER
+                    // leaves no partial state.
+                    if let Some(variant_column) = first_variant_column(&newly_added_columns) {
+                        let sink_names = auto_refresh_schema_sinks
+                            .iter()
+                            .map(|sink| format!("`{}`", sink.name))
+                            .join(", ");
+                        Err(MetaError::invalid_parameter(format!(
+                            "cannot add VARIANT column `{}` because sink(s) {} with auto schema refresh do not support VARIANT",
+                            variant_column.name_with_hidden(),
+                            sink_names,
+                        )))?;
+                    }
+                    let mut sinks = Vec::with_capacity(auto_refresh_schema_sinks.len());
+                    for sink in auto_refresh_schema_sinks {
+                        let sink_job_fragments = self
+                            .metadata_manager
+                            .get_job_fragments_by_id(sink.id.as_job_id())
+                            .await?;
+                        if sink_job_fragments.fragments.len() != 1 {
+                            Err(anyhow!(
+                                "auto schema refresh sink must have only one fragment, but got {}",
+                                sink_job_fragments.fragments.len()
+                            )
+                            .into())?;
+                        }
+                        let sink_ctx = sink_job_fragments.ctx;
+                        let original_sink_fragment =
+                            sink_job_fragments.fragments.into_values().next().unwrap();
+                        let (new_sink_fragment, new_schema, new_log_store_table) =
+                            rewrite_refresh_schema_sink_fragment(
+                                &original_sink_fragment,
+                                &sink,
+                                &newly_added_columns,
+                                &removed_columns,
+                                table,
+                                fragment_graph.table_fragment_id(),
+                                self.env.id_gen_manager(),
+                            )?;
+
+                        let streaming_job = StreamingJob::Sink(sink, None);
+
+                        let tmp_sink_model = self
+                            .metadata_manager
+                            .catalog_controller
+                            .create_job_catalog_for_replace(&streaming_job, None, None, None)
+                            .await?;
+                        let tmp_sink_id = tmp_sink_model.job_id.as_sink_id();
+                        temporary_job_ids.push(tmp_sink_id.as_object_id());
+                        let StreamingJob::Sink(sink, _) = streaming_job else {
+                            unreachable!()
+                        };
+
+                        sinks.push(AutoRefreshSchemaSinkContext {
+                            tmp_sink_id,
+                            original_sink: sink,
+                            original_fragment: original_sink_fragment,
+                            new_schema,
+                            newly_add_fields: newly_added_columns
+                                .iter()
+                                .map(|col| Field::from(&col.column_desc))
+                                .collect(),
+                            removed_column_names: removed_columns
+                                .iter()
+                                .map(|col| col.name.clone())
+                                .collect(),
+                            new_fragment: new_sink_fragment,
+                            new_log_store_table: new_log_store_table.map(Box::new),
+                            ctx: sink_ctx,
+                        });
+                    }
+                    Some(sinks)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let streaming_job_model = self
+                .metadata_manager
+                .catalog_controller
+                .create_job_catalog_for_replace(
+                    &streaming_job,
+                    Some(&ctx),
+                    fragment_graph.specified_parallelism().as_ref(),
+                    Some(fragment_graph.max_parallelism()),
+                )
+                .await?;
+            let tmp_id = streaming_job_model.job_id;
+            temporary_job_ids.push(tmp_id.as_object_id());
+
+            tracing::debug!(id = %job_id, "building replace streaming job");
             let (mut ctx, mut stream_job_fragments) = self
                 .build_replace_job(
                     ctx,
@@ -1834,11 +1830,15 @@ impl DdlController {
             self.stream_manager
                 .replace_stream_job(stream_job_fragments, ctx)
                 .await?;
-            (replace_upstream, auto_refresh_schema_sink_finish_ctx)
+            (
+                tmp_id,
+                replace_upstream,
+                auto_refresh_schema_sink_finish_ctx,
+            )
         };
 
         match result {
-            Ok((replace_upstream, auto_refresh_schema_sink_finish_ctx)) => {
+            Ok((tmp_id, replace_upstream, auto_refresh_schema_sink_finish_ctx)) => {
                 let version = self
                     .metadata_manager
                     .catalog_controller
@@ -1864,12 +1864,14 @@ impl DdlController {
             }
             Err(err) => {
                 tracing::error!(id = %job_id, error = ?err.as_report(), "failed to replace job");
-                let _ = self.metadata_manager
-                    .catalog_controller
-                    .try_abort_replacing_streaming_job(tmp_id, tmp_sink_ids)
-                    .await.inspect_err(|err| {
-                    tracing::error!(id = %job_id, error = ?err.as_report(), "failed to abort replacing job");
-                });
+                if !temporary_job_ids.is_empty() {
+                    let _ = self.metadata_manager
+                        .catalog_controller
+                        .try_abort_replacing_streaming_job(temporary_job_ids)
+                        .await.inspect_err(|err| {
+                        tracing::error!(id = %job_id, error = ?err.as_report(), "failed to abort replacing job");
+                    });
+                }
                 Err(err)
             }
         }

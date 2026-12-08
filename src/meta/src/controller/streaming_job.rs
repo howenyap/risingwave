@@ -2572,19 +2572,14 @@ impl CatalogController {
         ))
     }
 
-    /// Abort the replacing streaming job by deleting the temporary job object.
+    /// Abort the replace operation by deleting its temporary job objects.
     pub async fn try_abort_replacing_streaming_job(
         &self,
-        tmp_job_id: JobId,
-        tmp_sink_ids: Option<Vec<ObjectId>>,
+        root_ids: Vec<ObjectId>,
     ) -> MetaResult<()> {
         let inner = self.inner.write().await;
         let txn = inner.db.begin().await?;
 
-        let mut root_ids: Vec<ObjectId> = vec![tmp_job_id.into()];
-        if let Some(sink_ids) = &tmp_sink_ids {
-            root_ids.extend(sink_ids.iter().copied());
-        }
         let mut temporary_objects = Object::find()
             .filter(object::Column::Oid.is_in(root_ids.iter().copied()))
             .all(&txn)
