@@ -348,17 +348,28 @@ impl<K: HashKey, S: StateStore> HashAggExecutor<K, S> {
             call_visibilities.push(agg_call_filter_res);
         }
 
-        // Materialize input chunk if needed and possible.
-        // For aggregations without distinct, we can materialize before grouping.
-        for ((call, storage), visibility) in (this.agg_calls.iter())
+        let mut state_chunks = Vec::with_capacity(this.agg_calls.len());
+        let mut distinct_inputs = Vec::new();
+        for (call_idx, ((call, storage), visibility)) in this
+            .agg_calls
+            .iter()
             .zip_eq_fast(&mut this.storages)
             .zip_eq_fast(call_visibilities.iter())
+            .enumerate()
         {
-            if let AggStateStorage::MaterializedInput { table, mapping, .. } = storage
-                && !call.distinct
-            {
-                let chunk = chunk.project_with_vis(mapping.upstream_columns(), visibility.clone());
-                table.write_chunk(chunk);
+            state_chunks.push(storage.project_chunk(&chunk, call, visibility.clone()));
+            if let AggStateStorage::MaterializedInput { table, mapping, .. } = storage {
+                if call.distinct {
+                    distinct_inputs.push((
+                        call_idx,
+                        table,
+                        chunk.project(mapping.upstream_columns()),
+                    ));
+                } else {
+                    let input =
+                        chunk.project_with_vis(mapping.upstream_columns(), visibility.clone());
+                    table.write_chunk(input);
+                }
             }
         }
 
@@ -380,21 +391,18 @@ impl<K: HashKey, S: StateStore> HashAggExecutor<K, S> {
                     agg_group.group_key(),
                 )
                 .await?;
-            for ((call, storage), visibility) in (this.agg_calls.iter())
-                .zip_eq_fast(&mut this.storages)
-                .zip_eq_fast(visibilities.iter())
-            {
-                if let AggStateStorage::MaterializedInput { table, mapping, .. } = storage
-                    && call.distinct
-                {
-                    let chunk =
-                        chunk.project_with_vis(mapping.upstream_columns(), visibility.clone());
-                    table.write_chunk(chunk);
-                }
+            for (call_idx, table, input) in &mut distinct_inputs {
+                table.write_chunk(input.clone_with_vis(visibilities[*call_idx].clone()));
             }
-            agg_group
-                .apply_chunk(&chunk, &this.agg_calls, &this.agg_funcs, visibilities)
-                .await?;
+            let chunks =
+                state_chunks
+                    .iter_mut()
+                    .zip_eq_fast(visibilities)
+                    .map(|(chunk, visibility)| {
+                        chunk.set_visibility(visibility);
+                        &*chunk
+                    });
+            agg_group.apply_chunk(chunks, &this.agg_funcs).await?;
         }
 
         // Update the metrics.
