@@ -77,7 +77,7 @@ impl<const N: usize> Hitmap<N> {
 
 #[derive(Debug)]
 pub struct LocalHitmap<const N: usize> {
-    data: Box<[u64; N]>,
+    data: [u64; N],
 }
 
 impl<const N: usize> Default for LocalHitmap<N> {
@@ -96,9 +96,7 @@ impl<const N: usize> LocalHitmap<N> {
     }
 
     pub fn new() -> Self {
-        Self {
-            data: Box::new([0; N]),
-        }
+        Self { data: [0; N] }
     }
 
     pub fn reset(&mut self) {
@@ -142,9 +140,23 @@ impl<const N: usize> LocalHitmap<N> {
         self.fill(start_bit, end_bit)
     }
 
+    pub(crate) fn fill_with_contiguous_entries(
+        &mut self,
+        start: usize,
+        last_entry_start: usize,
+        end: usize,
+        len: usize,
+    ) {
+        let start_bit = Self::bits() * start / len;
+        let end_bit = Self::bits() * end / len;
+        let last_entry_bit = Self::bits() * last_entry_start / len;
+        // Each entry marks at least its starting bit, even if both endpoints round to it.
+        self.fill(start_bit, end_bit.max(last_entry_bit + 1));
+    }
+
     pub fn ones(&self) -> usize {
         let mut res = 0;
-        for elem in &*self.data {
+        for elem in &self.data {
             res += elem.count_ones() as usize;
         }
         res
@@ -177,6 +189,20 @@ impl<const N: usize> Drop for LocalHitmap<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_contiguous_entries_keep_the_last_entries_starting_bit() {
+        let global = Hitmap::<4>::default();
+        let mut per_entry = LocalHitmap::<4>::default();
+        per_entry.fill_with_range(0, 16, 1024);
+        per_entry.fill_with_range(16, 17, 1024);
+        let mut coalesced = LocalHitmap::<4>::default();
+        coalesced.fill_with_contiguous_entries(0, 16, 17, 1024);
+
+        assert_eq!(coalesced.to_hex_vec(), per_entry.to_hex_vec());
+        global.report(&mut per_entry);
+        global.report(&mut coalesced);
+    }
 
     #[test]
     fn test_hitmap() {

@@ -41,22 +41,20 @@ pub struct BlockIterator {
     last_key_len_type: LenType,
     last_value_len_type: LenType,
 
-    /// NOTE:
-    ///
-    /// - `hitmap` is supposed to be updated each time accessing the block data in a new position.
-    /// - `hitmap` must be reported to the block hitmap before drop.
     hitmap: LocalHitmap<{ Block::HITMAP_ELEMS }>,
+    hitmap_range: Range<usize>,
+    hitmap_last_entry_start: usize,
 }
 
 impl Drop for BlockIterator {
     fn drop(&mut self) {
+        self.flush_hitmap_range();
         self.block.hitmap().report(&mut self.hitmap);
     }
 }
 
 impl BlockIterator {
     pub fn new(block: BlockHolder) -> Self {
-        let hitmap = LocalHitmap::default();
         Self {
             block,
             offset: usize::MAX,
@@ -66,7 +64,9 @@ impl BlockIterator {
             entry_len: 0,
             last_key_len_type: LenType::u8,
             last_value_len_type: LenType::u8,
-            hitmap,
+            hitmap: LocalHitmap::default(),
+            hitmap_range: 0..0,
+            hitmap_last_entry_start: 0,
         }
     }
 
@@ -186,8 +186,10 @@ impl BlockIterator {
         self.offset = offset;
         self.entry_len = prefix.entry_len();
 
-        self.hitmap
-            .fill_with_range(self.offset, self.value_range.end, self.block.len());
+        if self.value_range.end > self.hitmap_range.end {
+            self.hitmap_range.end = self.value_range.end;
+            self.hitmap_last_entry_start = offset;
+        }
 
         true
     }
@@ -237,7 +239,9 @@ impl BlockIterator {
             self.restart_point_index -= 1;
         }
         let origin_offset = self.offset;
-        self.seek_restart_point_by_index(self.restart_point_index);
+        self.load_restart_point(self.restart_point_index);
+        // Replaying from the restart point reads every entry up to the original position.
+        self.hitmap_range.start = self.hitmap_range.start.min(self.offset);
         self.next_until_prev_offset(origin_offset);
         true
     }
@@ -301,6 +305,38 @@ impl BlockIterator {
 
     /// Seeks to the restart point by given restart point index.
     fn seek_restart_point_by_index(&mut self, index: usize) {
+        self.load_restart_point(index);
+        let start = self.offset;
+        let end = self.value_range.end;
+        if self.hitmap_range.is_empty()
+            || end < self.hitmap_range.start
+            || start > self.hitmap_range.end
+        {
+            self.flush_hitmap_range();
+            self.hitmap_range = start..end;
+            self.hitmap_last_entry_start = start;
+        } else {
+            self.hitmap_range.start = self.hitmap_range.start.min(start);
+            if end > self.hitmap_range.end {
+                self.hitmap_range.end = end;
+                self.hitmap_last_entry_start = start;
+            }
+        }
+    }
+
+    fn flush_hitmap_range(&mut self) {
+        if !self.hitmap_range.is_empty() {
+            self.hitmap.fill_with_contiguous_entries(
+                self.hitmap_range.start,
+                self.hitmap_last_entry_start,
+                self.hitmap_range.end,
+                self.block.len(),
+            );
+            self.hitmap_range = 0..0;
+        }
+    }
+
+    fn load_restart_point(&mut self, index: usize) {
         let restart_point = self.block.restart_point(index);
         let offset = restart_point.offset as usize;
         let prefix = self.decode_prefix_at(
@@ -314,9 +350,6 @@ impl BlockIterator {
         self.offset = offset;
         self.entry_len = prefix.entry_len();
         self.update_restart_point(index);
-
-        self.hitmap
-            .fill_with_range(self.offset, self.value_range.end, self.block.len());
     }
 
     fn update_restart_point(&mut self, index: usize) {
@@ -486,6 +519,113 @@ mod tests {
         assert_eq!(
             construct_full_key_struct_for_test(0, format!("k{:02}", 4).as_bytes(), 4),
             it.key()
+        );
+    }
+
+    #[test]
+    fn test_coalesced_hitmap_matches_per_entry_updates() {
+        let options = BlockBuilderOptions {
+            restart_interval: 3,
+            ..Default::default()
+        };
+        let mut builder = BlockBuilder::new(options);
+        for i in 0..12 {
+            builder.add_for_test(
+                construct_full_key_struct_for_test(0, &[i * 2], 1),
+                &[0; 200],
+            );
+        }
+        let capacity = builder.uncompressed_block_size();
+        let data = bytes::Bytes::copy_from_slice(builder.build());
+        let new_iter = || {
+            BlockIterator::new(BlockHolder::from_owned_block(Box::new(
+                Block::decode(data.clone(), capacity).unwrap(),
+            )))
+        };
+        let mut entries = Vec::new();
+        let mut iter = new_iter();
+        iter.seek_to_first();
+        while iter.is_valid() {
+            entries.push(iter.offset..iter.value_range.end);
+            iter.next();
+        }
+
+        let check =
+            |run: fn(&mut BlockIterator), visited: &[(usize, usize)], seek_key: Option<u8>| {
+                let mut iter = new_iter();
+                let block = &iter.block;
+                let hitmap = block.hitmap().clone();
+                let expected = crate::monitor::Hitmap::<{ Block::HITMAP_ELEMS }>::default();
+                let mut per_entry = LocalHitmap::default();
+                for &(start, end) in visited {
+                    for entry in &entries[start..end] {
+                        per_entry.fill_with_range(entry.start, entry.end, block.len());
+                    }
+                }
+                if let Some(key) = seek_key {
+                    block.search_restart_partition_point(|restart| {
+                        let offset = restart.offset as usize;
+                        let prefix = KeyPrefix::decode(
+                            &mut &block.data()[offset..],
+                            offset,
+                            restart.key_len_type,
+                            restart.value_len_type,
+                        );
+                        let key_range = prefix.diff_key_range();
+                        per_entry.fill_with_range(offset, key_range.end, block.len());
+                        block.data()[key_range.start] <= key
+                    });
+                }
+                expected.report(&mut per_entry);
+
+                run(&mut iter);
+                drop(iter);
+                assert_eq!(hitmap.to_hex_vec(), expected.to_hex_vec());
+            };
+
+        check(|_| {}, &[], None);
+        check(
+            |iter| {
+                iter.seek_to_first();
+                assert!(!iter.try_prev());
+                assert!(iter.try_next());
+                iter.next();
+            },
+            &[(0, 3)],
+            None,
+        );
+        check(
+            |iter| {
+                iter.seek_to_last();
+                assert!(!iter.try_next());
+                for _ in 0..4 {
+                    assert!(iter.try_prev());
+                }
+                iter.next();
+            },
+            &[(6, 12)],
+            None,
+        );
+        check(
+            |iter| {
+                iter.seek_to_first();
+                iter.seek_to_last();
+                iter.finish_block();
+                iter.seek_to_first();
+                iter.next();
+            },
+            &[(0, 2), (9, 12)],
+            None,
+        );
+        check(
+            |iter| iter.seek(construct_full_key_struct_for_test(0, &[14], 1)),
+            &[(6, 8)],
+            Some(14),
+        );
+        check(
+            |iter| iter.seek_le(construct_full_key_struct_for_test(0, &[11], 1)),
+            &[(3, 7)],
+            Some(11),
         );
     }
 
