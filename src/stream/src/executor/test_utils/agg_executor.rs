@@ -26,7 +26,7 @@ use risingwave_storage::StateStore;
 
 use crate::common::StateTableColumnMapping;
 use crate::common::table::state_table::StateTable;
-use crate::common::table::test_utils::gen_pbtable;
+use crate::common::table::test_utils::{gen_pbtable, gen_pbtable_with_value_indices};
 use crate::executor::aggregate::{
     AggExecutorArgs, AggStateStorage, HashAggExecutor, HashAggExecutorExtraArgs, SimpleAggExecutor,
     SimpleAggExecutorExtraArgs,
@@ -163,13 +163,16 @@ pub async fn create_intermediate_state_table<S: StateStore>(
         add_column_desc(agg_call.return_type.clone());
     });
 
+    // As planned by the frontend, only the agg states are values; the group key is the pk.
+    let value_indices = (group_key_indices.len()..column_descs.len()).collect();
     StateTable::from_table_catalog_inconsistent_op(
-        &gen_pbtable(
+        &gen_pbtable_with_value_indices(
             table_id,
             column_descs,
             order_types,
             (0..group_key_indices.len()).collect(),
             0,
+            value_indices,
         ),
         store,
         None,

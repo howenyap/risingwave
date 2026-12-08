@@ -123,6 +123,7 @@ fn setup_bench_hash_agg<S: StateStore>(store: S) -> Executor {
 
     // ---- Create MockSourceExecutor ----
     let (mut tx, source) = MockSource::channel();
+    let source = source.stop_on_finish(false);
     let source = source.into_executor(schema, StreamKey::new());
     tx.push_barrier(test_epoch(1), false);
     for chunk in chunks {

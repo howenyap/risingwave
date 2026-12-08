@@ -16,7 +16,7 @@ use risingwave_common::array::StreamChunk;
 use risingwave_common::bitmap::Bitmap;
 use risingwave_common::catalog::Schema;
 use risingwave_common::must_match;
-use risingwave_common::types::Datum;
+use risingwave_common::types::{DataType, Datum};
 use risingwave_common::util::sort_util::ColumnOrder;
 use risingwave_common_estimate_size::EstimateSize;
 use risingwave_expr::aggregate::{AggCall, AggregateState, BoxedAggregateFunction};
@@ -65,6 +65,12 @@ impl EstimateSize for AggState {
 }
 
 impl AggState {
+    /// Whether the heap size of this state is zero and stays zero whatever values it holds later,
+    /// i.e. it is a scalar value of a `state_type` that is stored inline.
+    pub fn has_constant_zero_heap_size(&self, state_type: &DataType) -> bool {
+        matches!(self, Self::Value(AggregateState::Datum(_))) && is_stored_inline(state_type)
+    }
+
     /// Create an [`AggState`] from a given [`AggCall`].
     #[expect(clippy::too_many_arguments)]
     pub fn create(
@@ -152,5 +158,90 @@ impl AggState {
             *state = func.create_state()?;
         }
         Ok(())
+    }
+}
+
+/// Whether scalars of `data_type` are stored inline in `ScalarImpl`, without heap allocation.
+fn is_stored_inline(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Boolean
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Decimal
+        | DataType::Date
+        | DataType::Time
+        | DataType::Timestamp
+        | DataType::Timestamptz
+        | DataType::Interval
+        | DataType::Serial => true,
+        DataType::Varchar
+        | DataType::Bytea
+        | DataType::Jsonb
+        | DataType::Int256
+        | DataType::Struct(_)
+        | DataType::List(_)
+        | DataType::Map(_)
+        | DataType::Vector(_)
+        | DataType::Variant => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use risingwave_common::types::ScalarImpl;
+
+    use super::*;
+
+    #[test]
+    fn test_is_stored_inline() {
+        for (data_type, text) in [
+            (DataType::Boolean, "true"),
+            (DataType::Int16, "1"),
+            (DataType::Int32, "1"),
+            (DataType::Int64, "1"),
+            (DataType::Float32, "1.5"),
+            (DataType::Float64, "1.5"),
+            (DataType::Decimal, "1.5"),
+            (DataType::Date, "2024-01-01"),
+            (DataType::Time, "12:00:00"),
+            (DataType::Timestamp, "2024-01-01 12:00:00"),
+            (DataType::Timestamptz, "2024-01-01 12:00:00+00:00"),
+            (DataType::Interval, "1 day"),
+            (DataType::Serial, "1"),
+            (DataType::Varchar, "abc"),
+            (DataType::Bytea, "\\x0102"),
+            (DataType::Jsonb, "{\"a\": 1}"),
+            (DataType::Int256, "1"),
+            (DataType::Int64.list(), "{1,2}"),
+        ] {
+            let scalar = ScalarImpl::from_text(text, &data_type).unwrap();
+            assert_eq!(
+                is_stored_inline(&data_type),
+                scalar.estimated_heap_size() == 0,
+                "{data_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_has_constant_zero_heap_size() {
+        let count = AggState::Value(AggregateState::Datum(Some(ScalarImpl::Int64(1))));
+        assert!(count.has_constant_zero_heap_size(&DataType::Int64));
+
+        let max = AggState::Value(AggregateState::Datum(None));
+        assert!(!max.has_constant_zero_heap_size(&DataType::Varchar));
+
+        let approx_count_distinct = AggState::Value(
+            risingwave_expr::aggregate::build_retractable(&AggCall::from_pretty(
+                "(approx_count_distinct:int8 $0:int8)",
+            ))
+            .unwrap()
+            .create_state()
+            .unwrap(),
+        );
+        assert!(!approx_count_distinct.has_constant_zero_heap_size(&DataType::Int64));
     }
 }

@@ -164,6 +164,23 @@ impl Strategy for OnlyOutputIfHasInput {
     }
 }
 
+/// Whether the heap size of all `states` stays zero, judged by their types in the intermediate
+/// state table.
+fn states_have_zero_heap_size<S: StateStore>(
+    states: &[AggState],
+    intermediate_state_table: &StateTable<S>,
+) -> bool {
+    let data_types = intermediate_state_table.get_data_types();
+    let state_type = |idx: usize| match intermediate_state_table.value_indices() {
+        Some(value_indices) => &data_types[value_indices[idx]],
+        None => &data_types[idx],
+    };
+    states
+        .iter()
+        .enumerate()
+        .all(|(idx, state)| state.has_constant_zero_heap_size(state_type(idx)))
+}
+
 /// [`GroupKey`] wraps a concrete group key and handle its mapping to state table pk.
 #[derive(Clone, Debug)]
 pub struct GroupKey {
@@ -226,6 +243,10 @@ pub struct AggGroup<S: StateStore, Strtg: Strategy> {
     /// Whether the emit policy is EOWC.
     emit_on_window_close: bool,
 
+    /// Whether the heap size of all `states` is known to stay zero, so that estimating it does
+    /// not need to walk them.
+    states_have_zero_heap_size: bool,
+
     _phantom: PhantomData<(S, Strtg)>,
 }
 
@@ -244,10 +265,11 @@ impl<S: StateStore, Strtg: Strategy> Debug for AggGroup<S, Strtg> {
 impl<S: StateStore, Strtg: Strategy> EstimateSize for AggGroup<S, Strtg> {
     fn estimated_heap_size(&self) -> usize {
         // TODO(rc): should include the size of `prev_inter_states` and `prev_outputs`
-        self.states
-            .iter()
-            .map(|state| state.estimated_heap_size())
-            .sum()
+        if self.states_have_zero_heap_size {
+            debug_assert_eq!(self.states_heap_size(), 0);
+            return 0;
+        }
+        self.states_heap_size()
     }
 }
 
@@ -294,6 +316,8 @@ impl<S: StateStore, Strtg: Strategy> AggGroup<S, Strtg> {
             states.push(state);
         }
 
+        let states_have_zero_heap_size =
+            states_have_zero_heap_size(&states, intermediate_state_table);
         let mut this = Self {
             ctx: Context { group_key },
             states,
@@ -301,6 +325,7 @@ impl<S: StateStore, Strtg: Strategy> AggGroup<S, Strtg> {
             prev_outputs: None, // will be set below
             row_count_index,
             emit_on_window_close,
+            states_have_zero_heap_size,
             _phantom: PhantomData,
         };
 
@@ -351,12 +376,21 @@ impl<S: StateStore, Strtg: Strategy> AggGroup<S, Strtg> {
             prev_outputs: None,      // this will make sure the outputs change to be `Insert`
             row_count_index,
             emit_on_window_close,
+            // The group is output and dropped right away, so its size is never tracked.
+            states_have_zero_heap_size: false,
             _phantom: PhantomData,
         })
     }
 
     pub fn group_key(&self) -> Option<&GroupKey> {
         self.ctx.group_key()
+    }
+
+    fn states_heap_size(&self) -> usize {
+        self.states
+            .iter()
+            .map(|state| state.estimated_heap_size())
+            .sum()
     }
 
     /// Get current row count of this group.
@@ -622,5 +656,112 @@ impl AggStateCacheStats {
     fn merge(&mut self, other: Self) {
         self.agg_state_cache_lookup_count += other.agg_state_cache_lookup_count;
         self.agg_state_cache_miss_count += other.agg_state_cache_miss_count;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use risingwave_common::catalog::{Field, TableId};
+    use risingwave_common::types::{DataType, ScalarImpl};
+    use risingwave_common::util::epoch::{EpochPair, test_epoch};
+    use risingwave_expr::aggregate::build_retractable;
+    use risingwave_storage::memory::MemoryStateStore;
+
+    use super::*;
+    use crate::executor::test_utils::agg_executor::{
+        create_agg_state_storage, create_intermediate_state_table,
+    };
+
+    async fn create_agg_group(
+        agg_calls: &[AggCall],
+    ) -> AggGroup<MemoryStateStore, OnlyOutputIfHasInput> {
+        let store = MemoryStateStore::new();
+        let input_fields = vec![
+            Field::unnamed(DataType::Varchar),
+            Field::unnamed(DataType::Int64),
+        ];
+        let group_key_indices = [0];
+        let stream_key = [1];
+
+        let mut storages = Vec::new();
+        for (idx, agg_call) in agg_calls.iter().enumerate() {
+            storages.push(
+                create_agg_state_storage(
+                    store.clone(),
+                    TableId::new(idx as u32),
+                    agg_call,
+                    &group_key_indices,
+                    &stream_key,
+                    input_fields.clone(),
+                    false,
+                )
+                .await,
+            );
+        }
+        let mut intermediate_state_table = create_intermediate_state_table(
+            store,
+            TableId::new(agg_calls.len() as u32),
+            agg_calls,
+            &group_key_indices,
+            input_fields.clone(),
+        )
+        .await;
+        intermediate_state_table
+            .init_epoch(EpochPair::new_test_epoch(test_epoch(1)))
+            .await
+            .unwrap();
+
+        let agg_funcs: Vec<_> = agg_calls
+            .iter()
+            .map(|call| build_retractable(call).unwrap())
+            .collect();
+        let group_key = GroupKey::new(
+            OwnedRow::new(vec![Some(ScalarImpl::Utf8("key".into()))]),
+            None,
+        );
+        let (agg_group, _) = AggGroup::create(
+            PbAggNodeVersion::LATEST,
+            Some(group_key),
+            agg_calls,
+            &agg_funcs,
+            &storages,
+            &intermediate_state_table,
+            &stream_key,
+            0,
+            false,
+            1024,
+            &Schema::new(input_fields),
+        )
+        .await
+        .unwrap();
+        agg_group
+    }
+
+    #[tokio::test]
+    async fn test_estimated_heap_size_of_inline_states() {
+        let agg_group = create_agg_group(&[
+            AggCall::from_pretty("(count:int8)"),
+            AggCall::from_pretty("(sum:int8 $1:int8)"),
+            AggCall::from_pretty("(sum:decimal $1:int8)"),
+        ])
+        .await;
+        assert!(agg_group.states_have_zero_heap_size);
+        assert_eq!(agg_group.estimated_heap_size(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_estimated_heap_size_of_heap_allocated_states() {
+        for agg_call in [
+            "(approx_count_distinct:int8 $1:int8)",
+            "(max:varchar $0:varchar)",
+        ] {
+            let agg_group = create_agg_group(&[
+                AggCall::from_pretty("(count:int8)"),
+                AggCall::from_pretty(agg_call),
+            ])
+            .await;
+            assert!(!agg_group.states_have_zero_heap_size, "{agg_call}");
+            assert!(agg_group.estimated_heap_size() > 0, "{agg_call}");
+        }
     }
 }
