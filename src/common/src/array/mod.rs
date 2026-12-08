@@ -488,6 +488,30 @@ macro_rules! array_builder_impl_enum {
 
 for_all_variants! { array_builder_impl_enum }
 
+macro_rules! append_datum {
+    ($builder:expr, $datum:expr, $method:ident $(, $count:expr)?) => {
+        match $datum {
+            None => dispatch_array_builder_variants!($builder, inner, {
+                inner.$method($($count,)? None)
+            }),
+            Some(scalar_ref) => {
+                dispatch_array_builder_variants!($builder, inner, [I = VARIANT_NAME], {
+                    inner.$method(
+                        $($count,)?
+                        Some(scalar_ref.try_into().unwrap_or_else(|_| {
+                            panic!(
+                                "type mismatch, array builder type: {}, scalar type: {}",
+                                I,
+                                scalar_ref.get_ident()
+                            )
+                        })),
+                    )
+                })
+            }
+        }
+    };
+}
+
 /// Implements all `ArrayBuilder` functions with `for_all_variant`.
 impl ArrayBuilderImpl {
     pub fn with_type(capacity: usize, ty: DataType) -> Self {
@@ -509,29 +533,13 @@ impl ArrayBuilderImpl {
     /// Append a [`Datum`] or [`DatumRef`] multiple times,
     /// panicking if the datum's type does not match the array builder's type.
     pub fn append_n(&mut self, n: usize, datum: impl ToDatumRef) {
-        match datum.to_datum_ref() {
-            None => dispatch_array_builder_variants!(self, inner, { inner.append_n(n, None) }),
-
-            Some(scalar_ref) => {
-                dispatch_array_builder_variants!(self, inner, [I = VARIANT_NAME], {
-                    inner.append_n(
-                        n,
-                        Some(scalar_ref.try_into().unwrap_or_else(|_| {
-                            panic!(
-                                "type mismatch, array builder type: {}, scalar type: {}",
-                                I,
-                                scalar_ref.get_ident()
-                            )
-                        })),
-                    )
-                })
-            }
-        }
+        append_datum!(self, datum.to_datum_ref(), append_n, n)
     }
 
-    /// Append a [`Datum`] or [`DatumRef`], return error while type not match.
+    /// Append a [`Datum`] or [`DatumRef`], panicking if the datum's type does not match the builder's.
+    #[inline]
     pub fn append(&mut self, datum: impl ToDatumRef) {
-        self.append_n(1, datum);
+        append_datum!(self, datum.to_datum_ref(), append)
     }
 
     pub fn append_array_element(&mut self, other: &ArrayImpl, idx: usize) {
@@ -672,6 +680,40 @@ mod tests {
 
     use super::*;
     use crate::util::iter_util::ZipEqFast;
+
+    #[test]
+    fn test_array_builder_impl_append() {
+        let mut builder = ArrayBuilderImpl::with_type(0, DataType::Int64);
+        let mut expected: Vec<DatumRef<'_>> = (0..130)
+            .map(|i| (i % 3 != 0).then_some(ScalarRefImpl::Int64(i)))
+            .collect();
+        for &datum in &expected {
+            builder.append(datum);
+        }
+        let owned: Datum = Some(42_i64.into());
+        builder.append(&owned);
+        expected.push(owned.to_datum_ref());
+        builder.append_null();
+        expected.push(None);
+        let repeated = Some(ScalarRefImpl::Int64(7));
+        builder.append_n(2, repeated);
+        expected.extend([repeated; 2]);
+        assert_eq!(builder.finish().iter().collect::<Vec<_>>(), expected);
+
+        let mut builder = ArrayBuilderImpl::with_type(0, DataType::Varchar);
+        let expected = [Some(ScalarRefImpl::Utf8("value")), None];
+        for datum in expected {
+            builder.append(datum);
+        }
+        assert_eq!(builder.finish().iter().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    #[should_panic(expected = "type mismatch, array builder type: Int64, scalar type: Utf8")]
+    fn test_array_builder_impl_append_type_mismatch() {
+        let mut builder = ArrayBuilderImpl::with_type(0, DataType::Int64);
+        builder.append(Some(ScalarRefImpl::Utf8("value")));
+    }
 
     fn filter<'a, A, F>(data: &'a A, pred: F) -> ArrayResult<A>
     where

@@ -288,6 +288,12 @@ impl<T: PrimitiveArrayItemType> ArrayBuilder for PrimitiveArrayBuilder<T> {
         Self::new(capacity)
     }
 
+    #[inline]
+    fn append(&mut self, value: Option<T>) {
+        self.bitmap.append(value.is_some());
+        self.data.push(value.unwrap_or_default());
+    }
+
     fn append_n(&mut self, n: usize, value: Option<T>) {
         match value {
             Some(x) => {
