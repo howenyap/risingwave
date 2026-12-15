@@ -492,6 +492,14 @@ impl<'a> EncodedBytes<'a> {
             data: &encoded_bytes[data_start_idx..],
         })
     }
+
+    fn read_offset(offsets: &mut &[u8], width: OffsetWidth) -> usize {
+        match width {
+            OffsetWidth::Offset8 => offsets.get_u8() as usize,
+            OffsetWidth::Offset16 => offsets.get_u16_le() as usize,
+            OffsetWidth::Offset32 => offsets.get_u32_le() as usize,
+        }
+    }
 }
 
 impl<'a> Iterator for EncodedBytes<'a> {
@@ -505,15 +513,13 @@ impl<'a> Iterator for EncodedBytes<'a> {
 
         let id = self.column_ids.get_i32_le();
 
-        let offset_width = self.header.offset().width();
-        let get_offset = |offsets: &mut &[u8]| offsets.get_uint_le(offset_width) as usize;
-
-        let this_offset = get_offset(&mut self.offsets);
+        let offset_width = self.header.offset();
+        let this_offset = Self::read_offset(&mut self.offsets, offset_width);
         let next_offset = if self.offsets.is_empty() {
             self.data.len()
         } else {
-            let mut peek_offsets = self.offsets; // copy the reference to the slice to avoid mutating the buf position
-            get_offset(&mut peek_offsets)
+            let mut peek_offsets = self.offsets;
+            Self::read_offset(&mut peek_offsets, offset_width)
         };
 
         let data = &self.data[this_offset..next_offset];
@@ -678,4 +684,31 @@ pub fn try_drop_invalid_columns(
 
     let row_bytes = Serializer::new(&column_ids, dummy_data_types).serialize_raw(datums);
     Some(row_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_offset_widths() {
+        let serializer = Serializer::new(
+            &[ColumnId::new(1), ColumnId::new(2), ColumnId::new(3)],
+            [const { DataType::Bytea }; 3],
+        );
+        for (width, len) in [
+            (OffsetWidth::Offset8, 0x81),
+            (OffsetWidth::Offset16, 0x8123),
+            (OffsetWidth::Offset32, 0x18123),
+        ] {
+            let data = vec![0xab; len];
+            let bytes = serializer.serialize_raw([Some(data.as_slice()), None, Some(&[0xcd])]);
+            let mut columns = EncodedBytes::new(&bytes).unwrap();
+            assert_eq!(columns.header.offset(), width);
+            assert_eq!(columns.next(), Some((1, data.as_slice())));
+            assert_eq!(columns.next(), Some((2, [].as_slice())));
+            assert_eq!(columns.next(), Some((3, [0xcd].as_slice())));
+            assert_eq!(columns.next(), None);
+        }
+    }
 }
