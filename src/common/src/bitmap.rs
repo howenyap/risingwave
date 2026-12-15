@@ -130,6 +130,9 @@ impl BitmapBuilder {
 
     /// Appends `n` bits to the back.
     pub fn append_n(&mut self, mut n: usize, bit_set: bool) -> &mut Self {
+        if n == 1 {
+            return self.append(bit_set);
+        }
         while n != 0 && !self.len.is_multiple_of(BITS) {
             self.append(bit_set);
             n -= 1;
@@ -924,6 +927,24 @@ mod tests {
                 64 + 64 + 8 + 8 + 8
             ),
         );
+    }
+
+    #[test]
+    fn test_builder_append_n_single_bit() {
+        let bits: Vec<bool> = (0..200).map(|i| i % 3 == 0 || i % 7 == 0).collect();
+        let mut expected = BitmapBuilder::default();
+        let mut builder = BitmapBuilder::default();
+        for &bit in &bits {
+            expected.append(bit);
+            builder.append_n(1, bit);
+        }
+        builder
+            .append_n(70, true)
+            .append_n(1, false)
+            .append_n(0, true);
+        expected.append_n(70, true).append(false);
+        assert_eq!(builder.len(), bits.len() + 71);
+        assert_eq!(builder.finish(), expected.finish());
     }
 
     #[test]
