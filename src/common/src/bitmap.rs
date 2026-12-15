@@ -824,22 +824,16 @@ impl iter::Iterator for BitmapOnesIter<'_> {
                 bits,
                 cur_idx,
                 cur_bits,
-            } => {
-                while *cur_bits == Some(0) {
-                    *cur_idx += 1;
-                    *cur_bits = if *cur_idx >= bits.len() {
-                        None
-                    } else {
-                        Some(bits[*cur_idx])
-                    };
+            } => loop {
+                let word = (*cur_bits)?;
+                if word != 0 {
+                    // Clear the lowest set bit and yield its index.
+                    *cur_bits = Some(word & (word - 1));
+                    return Some(*cur_idx * BITS + word.trailing_zeros() as usize);
                 }
-                cur_bits.map(|bits| {
-                    let low_bit = bits.isolate_lowest_one();
-                    let low_bit_idx = bits.trailing_zeros();
-                    *cur_bits = Some(bits ^ low_bit);
-                    *cur_idx * BITS + low_bit_idx as usize
-                })
-            }
+                *cur_idx += 1;
+                *cur_bits = bits.get(*cur_idx).copied();
+            },
         }
     }
 
@@ -1168,6 +1162,20 @@ mod tests {
         for _ in 0..5 {
             let item = iter.next();
             assert!(item.is_none());
+        }
+    }
+
+    #[test]
+    fn test_bitmap_iter_ones_matches_iter() {
+        let cases = [
+            Bitmap::from_indices(200, [7, 160]),
+            Bitmap::from_indices(256, [0, 63, 64, 127]),
+            Bitmap::from_indices(1024, (0..1024).step_by(16)),
+            Bitmap::from_bytes(&[0x7f; 128]),
+        ];
+        for bitmap in cases {
+            let expected: Vec<_> = (0..bitmap.len()).filter(|&i| bitmap.is_set(i)).collect();
+            assert_eq!(bitmap.iter_ones().collect::<Vec<_>>(), expected);
         }
     }
 
